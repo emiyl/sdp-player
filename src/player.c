@@ -70,6 +70,16 @@ SdpPlayer *sdp_player_open(const char *sdp_path, const SdpPlayerOptions *options
 
     profile_init(&player->profile, profile_path);
     player->media.profile = &player->profile;
+    if (options) {
+        player->video_callback = options->video_callback;
+        player->video_userdata = options->video_userdata;
+        player->audio_callback = options->audio_callback;
+        player->audio_userdata = options->audio_userdata;
+        player->media.video_callback = options->video_callback;
+        player->media.video_userdata = options->video_userdata;
+        player->media.audio_callback = options->audio_callback;
+        player->media.audio_userdata = options->audio_userdata;
+    }
     if (media_init(&player->media,
                    player->network.format,
                    process_video ? player->network.video_index : -1,

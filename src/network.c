@@ -9,6 +9,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+#if !defined(__SWITCH__) && !defined(_WIN32)
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#endif
 #ifdef __SWITCH__
 #include <switch.h>
 #include <sys/socket.h>
@@ -598,7 +603,7 @@ static int append_h264_parameter_sets(Network *network)
     return 1;
 }
 
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || (!defined(_WIN32))
 static void configure_udp_receive_buffer(int socket_fd)
 {
     int requested_size = 1024 * 1024;
@@ -874,92 +879,101 @@ static int demux_thread(void *opaque)
     socketExit();
     return 0;
 #else
-    avformat_network_init();
-    AVDictionary *udp_options = NULL;
-    av_dict_set(&udp_options, "protocol_whitelist", "udp", 0);
-    av_dict_set(&udp_options, "listen", "1", 0);
-    av_dict_set(&udp_options, "buffer_size", "4194304", 0);
-    av_dict_set(&udp_options, "fifo_size", "4194304", 0);
-    av_dict_set(&udp_options, "reuse", "1", 0);
+    int video_port = 5004;
+    int audio_port = 5006;
+    char *video_port_text = strrchr(network->video_address, ':');
+    char *audio_port_text = strrchr(network->audio_address, ':');
+    if (video_port_text)
+        video_port = atoi(video_port_text + 1);
+    if (audio_port_text)
+        audio_port = atoi(audio_port_text + 1);
 
-    if (network->video_address[0]) {
-        char video_udp_address[128];
-        char *port = strrchr(network->video_address, ':');
-        snprintf(video_udp_address, sizeof(video_udp_address),
-                 "udp://0.0.0.0:%s",
-                 port ? port + 1 : "5004");
-        int video_error = avformat_open_input(
-            &network->video_format,
-            video_udp_address,
-            av_find_input_format("udp"),
-            &udp_options
-        );
-#ifdef DEBUG
-        if (video_error < 0) {
-            char av_error_text[AV_ERROR_MAX_STRING_SIZE];
-            av_strerror(video_error, av_error_text,
-                        sizeof(av_error_text));
-            debug_log("video RTP open failed\n");
-            debug_log("video receive URL: %s\n",
-                        network->video_address);
-            debug_log("video RTP AV error: %d (0x%x): %s\n",
-                        video_error, (unsigned)video_error,
-                        av_error_text);
+    network->video_socket =
+        network->video_address[0]
+            ? socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) : -1;
+    network->audio_socket =
+        network->audio_address[0]
+            ? socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) : -1;
+
+    if (network->video_socket >= 0) {
+        configure_udp_receive_buffer(network->video_socket);
+        int reuse = 1;
+        setsockopt(network->video_socket, SOL_SOCKET, SO_REUSEADDR,
+                   &reuse, sizeof(reuse));
+        struct sockaddr_in video_addr;
+        memset(&video_addr, 0, sizeof(video_addr));
+        video_addr.sin_family = AF_INET;
+        video_addr.sin_port = htons((uint16_t)video_port);
+        video_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        if (bind(network->video_socket,
+                 (struct sockaddr *)&video_addr,
+                 sizeof(video_addr)) < 0) {
+            close(network->video_socket);
+            network->video_socket = -1;
         } else {
-            debug_log("video RTP open succeeded\n");
+            int flags = fcntl(network->video_socket, F_GETFL, 0);
+            if (flags >= 0)
+                fcntl(network->video_socket, F_SETFL,
+                      flags | O_NONBLOCK);
         }
-#endif
     }
-    if (network->audio_address[0]) {
-        char audio_udp_address[128];
-        char *port = strrchr(network->audio_address, ':');
-        snprintf(audio_udp_address, sizeof(audio_udp_address),
-                 "udp://0.0.0.0:%s",
-                 port ? port + 1 : "5006");
-        int audio_error = avformat_open_input(
-            &network->audio_format,
-            audio_udp_address,
-            av_find_input_format("udp"),
-            &udp_options
-        );
-#ifdef DEBUG
-        if (audio_error < 0) {
-            char av_error_text[AV_ERROR_MAX_STRING_SIZE];
-            av_strerror(audio_error, av_error_text,
-                        sizeof(av_error_text));
-            debug_log("audio RTP open failed\n");
-            debug_log("audio receive URL: %s\n",
-                        network->audio_address);
-            debug_log("audio RTP AV error: %d (0x%x): %s\n",
-                        audio_error, (unsigned)audio_error,
-                        av_error_text);
+    if (network->audio_socket >= 0) {
+        configure_udp_receive_buffer(network->audio_socket);
+        int reuse = 1;
+        setsockopt(network->audio_socket, SOL_SOCKET, SO_REUSEADDR,
+                   &reuse, sizeof(reuse));
+        struct sockaddr_in audio_addr;
+        memset(&audio_addr, 0, sizeof(audio_addr));
+        audio_addr.sin_family = AF_INET;
+        audio_addr.sin_port = htons((uint16_t)audio_port);
+        audio_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        if (bind(network->audio_socket,
+                 (struct sockaddr *)&audio_addr,
+                 sizeof(audio_addr)) < 0) {
+            close(network->audio_socket);
+            network->audio_socket = -1;
         } else {
-            debug_log("audio RTP open succeeded\n");
+            int flags = fcntl(network->audio_socket, F_GETFL, 0);
+            if (flags >= 0)
+                fcntl(network->audio_socket, F_SETFL,
+                      flags | O_NONBLOCK);
         }
-#endif
     }
-    av_dict_free(&udp_options);
+
     AVPacket *packet = av_packet_alloc();
+    uint8_t datagram[65536];
     while (!SDL_AtomicGet(&network->stop)) {
-        av_packet_unref(packet);
-        int read_error = AVERROR(EAGAIN);
-        int packet_stream_index = -1;
-        if (network->video_format) {
-            read_error = av_read_frame(network->video_format, packet);
-            if (read_error >= 0) {
+        int received = 0;
+        if (network->video_socket >= 0) {
+            ssize_t length = recvfrom(network->video_socket,
+                                      datagram, sizeof(datagram), 0,
+                                      NULL, NULL);
+            if (length > 0) {
+                av_packet_unref(packet);
+                uint8_t *data = av_malloc((size_t)length);
+                if (data) {
+                    memcpy(data, datagram, (size_t)length);
+                    av_packet_from_data(packet, data, (int)length);
                 if (depacketize_h264(network, packet)) {
-                    packet_stream_index = network->video_index;
+                    packet->stream_index = network->video_index;
                     network->video_packets_received++;
                     network->video_bytes_received += packet->size;
-                } else {
-                    read_error = AVERROR(EAGAIN);
+                    packet_queue_push(&network->queue, packet);
+                    received = 1;
                 }
             }
         }
-        if (read_error < 0 && network->audio_format) {
+        }
+        if (!received && network->audio_socket >= 0) {
+            ssize_t length = recvfrom(network->audio_socket,
+                                      datagram, sizeof(datagram), 0,
+                                      NULL, NULL);
+            if (length > 0) {
             av_packet_unref(packet);
-            read_error = av_read_frame(network->audio_format, packet);
-            if (read_error >= 0) {
+                uint8_t *data = av_malloc((size_t)length);
+                if (data) {
+                    memcpy(data, datagram, (size_t)length);
+                    av_packet_from_data(packet, data, (int)length);
                 uint8_t *payload = NULL;
                 size_t payload_size = 0;
                 if (rtp_strip_header(packet, 97, &payload,
@@ -970,38 +984,17 @@ static int demux_thread(void *opaque)
                         av_packet_unref(packet);
                         av_packet_from_data(packet, audio_data,
                                             (int)payload_size);
-                        packet_stream_index = network->audio_index;
+                        packet->stream_index = network->audio_index;
                         network->audio_packets_received++;
                         network->audio_bytes_received += packet->size;
-                    } else {
-                        read_error = AVERROR(ENOMEM);
+                        packet_queue_push(&network->queue, packet);
                     }
-                } else {
-                    read_error = AVERROR(EAGAIN);
                 }
             }
         }
-        if (read_error < 0) {
-#ifdef DEBUG
-            Uint32 now = SDL_GetTicks();
-            if (now - network->last_read_error_ms >= 1000) {
-                char av_error_text[AV_ERROR_MAX_STRING_SIZE];
-                av_strerror(read_error, av_error_text,
-                            sizeof(av_error_text));
-                debug_log("demux av_read_frame failed\n");
-                debug_log("AV error: %d (0x%x): %s\n",
-                            read_error, (unsigned)read_error,
-                            av_error_text);
-                debug_log("errno: %d (%s)\n", errno, strerror(errno));
-                network->last_read_error_ms = now;
-            }
-#endif
-            av_packet_unref(packet);
-            SDL_Delay(25);
-        } else {
-            packet->stream_index = packet_stream_index;
-            packet_queue_push(&network->queue, packet);
         }
+        if (!received)
+            SDL_Delay(1);
     }
     av_packet_free(&packet);
     return 0;

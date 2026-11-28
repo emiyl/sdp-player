@@ -9,12 +9,6 @@ extern "C" {
 
 typedef struct SdpPlayer SdpPlayer;
 
-typedef struct SdpPlayerOptions {
-    int process_video;
-    int process_audio;
-    const char *profile_path;
-} SdpPlayerOptions;
-
 typedef struct SdpPlayerFrame {
     int stream_index;
     unsigned char *data;
@@ -38,6 +32,18 @@ typedef void (*SdpPlayerAudioCallback)(
     const unsigned char *pcm,
     size_t size
 );
+
+typedef struct SdpPlayerOptions {
+    int process_video;
+    int process_audio;
+    const char *profile_path;
+    SdpPlayerVideoCallback video_callback;
+    void *video_userdata;
+    SdpPlayerAudioCallback audio_callback;
+    void *audio_userdata;
+} SdpPlayerOptions;
+
+typedef struct SdpPlayerOptions SdpPlayerOptions;
 
 void sdp_player_set_video_callback(
     SdpPlayer *player,
