@@ -603,10 +603,54 @@ static int append_h264_parameter_sets(Network *network)
     return 1;
 }
 
+static int cache_h264_parameter_sets(Network *network,
+                                     const uint8_t *nal,
+                                     size_t nal_size)
+{
+    if (!nal || !nal_size)
+        return 0;
+    uint8_t nal_type = nal[0] & 0x1f;
+    if (nal_type != 7 && nal_type != 8)
+        return 0;
+#ifdef DEBUG
+    debug_log("H264 cache parameter set type=%u size=%zu\n",
+              nal_type, nal_size);
+#endif
+
+    size_t old_size = network->h264_parameter_sets_size;
+    for (size_t i = 0;
+         i + 4 + nal_size <= old_size;) {
+        if (network->h264_parameter_sets[i] == 0 &&
+            network->h264_parameter_sets[i + 1] == 0 &&
+            network->h264_parameter_sets[i + 2] == 0 &&
+            network->h264_parameter_sets[i + 3] == 1 &&
+            memcmp(network->h264_parameter_sets + i + 4,
+                   nal, nal_size) == 0)
+            return 1;
+        i++;
+    }
+
+    size_t required = old_size + 4 + nal_size;
+    uint8_t *sets = realloc(
+        network->h264_parameter_sets, required);
+    if (!sets)
+        return 0;
+    network->h264_parameter_sets = sets;
+    size_t position = old_size;
+    sets[position++] = 0;
+    sets[position++] = 0;
+    sets[position++] = 0;
+    sets[position++] = 1;
+    memcpy(sets + position, nal, nal_size);
+    network->h264_parameter_sets_size =
+        position + nal_size;
+    return 1;
+}
+
 #if defined(__SWITCH__) || (!defined(_WIN32))
 static void configure_udp_receive_buffer(int socket_fd)
 {
-    int requested_size = 1024 * 1024;
+    int requested_size = 4 * 1024 * 1024;
     setsockopt(socket_fd, SOL_SOCKET, SO_RCVBUF,
                &requested_size, sizeof(requested_size));
 }
@@ -629,13 +673,88 @@ static int depacketize_h264(Network *network, AVPacket *packet)
     uint16_t rtp_sequence =
         ((uint16_t)packet->data[2] << 8) |
         packet->data[3];
+    uint32_t rtp_ssrc =
+        ((uint32_t)packet->data[8] << 24) |
+        ((uint32_t)packet->data[9] << 16) |
+        ((uint32_t)packet->data[10] << 8) |
+        packet->data[11];
+    if (!network->h264_ssrc_valid ||
+        network->h264_ssrc != rtp_ssrc) {
+#ifdef DEBUG
+        if (network->h264_ssrc_valid)
+            debug_log("RTP SSRC changed: previous=%08x current=%08x; resetting sequence state\n",
+                      network->h264_ssrc, rtp_ssrc);
+#endif
+        network->h264_ssrc = rtp_ssrc;
+        network->h264_ssrc_valid = 1;
+        network->h264_last_sequence = rtp_sequence;
+        network->h264_fragment_active = 0;
+        network->h264_fragment_size = 0;
+    }
+    int marker = (packet->data[1] & 0x80) != 0;
+    uint8_t incoming_nal_type = payload[0] & 0x1f;
+#ifdef DEBUG
+    static Uint64 rtp_debug_packet_count;
+    rtp_debug_packet_count++;
+    if (incoming_nal_type == 28 && payload_size >= 2) {
+        uint8_t fu_nal_type = payload[1] & 0x1f;
+        int start = (payload[1] & 0x80) != 0;
+        int end = (payload[1] & 0x40) != 0;
+        if (start || end ||
+            rtp_debug_packet_count <= 20)
+            debug_log("RTP seq=%u ts=%u marker=%d FU-A type=%u start=%d end=%d payload=%zu\n",
+                      rtp_sequence, rtp_timestamp, marker,
+                      fu_nal_type, start, end, payload_size);
+    } else if (incoming_nal_type == 24 ||
+               incoming_nal_type >= 1 && incoming_nal_type <= 9 ||
+               rtp_debug_packet_count <= 20) {
+        debug_log("RTP seq=%u ts=%u marker=%d NAL type=%u payload=%zu\n",
+                  rtp_sequence, rtp_timestamp, marker,
+                  incoming_nal_type, payload_size);
+    }
+#endif
+    if (network->h264_last_sequence &&
+        rtp_sequence != network->h264_last_sequence &&
+        rtp_sequence !=
+            (uint16_t)(network->h264_last_sequence + 1)) {
+        uint16_t forward_distance =
+            (uint16_t)(rtp_sequence -
+                       network->h264_last_sequence);
+        if (forward_distance < 32768) {
+#ifdef DEBUG
+            debug_log("RTP gap: previous seq=%u current seq=%u missing=%u ts=%u type=%u wait_for_idr=%d\n",
+                      network->h264_last_sequence, rtp_sequence,
+                      forward_distance - 1, rtp_timestamp,
+                      incoming_nal_type, network->h264_wait_for_idr);
+#endif
+            network->h264_fragment_active = 0;
+            network->h264_fragment_size = 0;
+        }
+    }
+    network->h264_last_sequence = rtp_sequence;
 
     uint8_t nal_type = payload[0] & 0x1f;
     if (nal_type >= 1 && nal_type <= 23) {
+        if (network->h264_fragment_active) {
+            network->h264_fragment_active = 0;
+            network->h264_fragment_size = 0;
+        }
+        if (nal_type == 7 || nal_type == 8) {
+            cache_h264_parameter_sets(
+                network, payload, payload_size);
+            return 0;
+        }
+        if (nal_type == 6 || nal_type == 9)
+            return 0;
+        if (network->h264_wait_for_idr && nal_type != 5)
+            return 0;
         if (nal_type == 1 && !network->h264_seen_idr)
             return 0;
-        network->h264_fragment_size = 0;
-        network->h264_fragment_active = 0;
+        if (network->h264_fragment_size &&
+            network->h264_fragment_timestamp != rtp_timestamp) {
+            network->h264_fragment_size = 0;
+            network->h264_fragment_active = 0;
+        }
         network->h264_fragment_timestamp = rtp_timestamp;
         if (nal_type == 5)
             append_h264_parameter_sets(network);
@@ -644,6 +763,10 @@ static int depacketize_h264(Network *network, AVPacket *packet)
             return 0;
         if (nal_type == 5)
             network->h264_seen_idr = 1;
+        if (nal_type == 5)
+            network->h264_wait_for_idr = 0;
+        if (!marker && nal_type != 5)
+            return 0;
     } else if (nal_type == 24) {
         network->h264_fragment_size = 0;
         network->h264_fragment_active = 0;
@@ -660,6 +783,28 @@ static int depacketize_h264(Network *network, AVPacket *packet)
                 return 0;
             uint8_t stap_nal_type =
                 payload[offset] & 0x1f;
+            if (stap_nal_type == 7 ||
+                stap_nal_type == 8) {
+                cache_h264_parameter_sets(
+                    network, payload + offset, nal_size);
+                offset += nal_size;
+                continue;
+            }
+            if (stap_nal_type == 6 ||
+                stap_nal_type == 9) {
+                offset += nal_size;
+                continue;
+            }
+            if (stap_nal_type == 1 &&
+                !network->h264_seen_idr) {
+                offset += nal_size;
+                continue;
+            }
+            if (network->h264_wait_for_idr &&
+                stap_nal_type != 5) {
+                offset += nal_size;
+                continue;
+            }
             if (stap_nal_type == 5 &&
                 !append_h264_parameter_sets(network))
                 return 0;
@@ -667,9 +812,14 @@ static int depacketize_h264(Network *network, AVPacket *packet)
                                payload + offset + 1, nal_size - 1))
                 return 0;
             if (stap_nal_type == 5)
+            {
                 network->h264_seen_idr = 1;
+                network->h264_wait_for_idr = 0;
+            }
             offset += nal_size;
         }
+        if (!((packet->data[1] & 0x80) != 0))
+            return 0;
     } else if (nal_type == 28 && payload_size >= 2) {
         uint8_t fu_header = payload[1];
         uint8_t fu_nal_type = fu_header & 0x1f;
@@ -678,6 +828,58 @@ static int depacketize_h264(Network *network, AVPacket *packet)
             packet->data[3];
         int start = (fu_header & 0x80) != 0;
         int end = (fu_header & 0x40) != 0;
+        if (fu_nal_type == 7 || fu_nal_type == 8) {
+            if (start) {
+                network->h264_fragment_size = 0;
+                network->h264_fragment_active = 1;
+                network->h264_fragment_sequence = sequence;
+                network->h264_fragment_timestamp = rtp_timestamp;
+                if (!append_annexb_fragment(
+                        network, payload + 2, payload_size - 2))
+                    return 0;
+            } else {
+                if (!network->h264_fragment_active ||
+                    network->h264_fragment_timestamp != rtp_timestamp ||
+                    sequence !=
+                        (uint16_t)(network->h264_fragment_sequence + 1)) {
+#ifdef DEBUG
+                    debug_log("FU-A discontinuity: ts=%u current_seq=%u active_ts=%u active_seq=%u type=%u\n",
+                              rtp_timestamp, sequence,
+                              network->h264_fragment_timestamp,
+                              network->h264_fragment_sequence,
+                              fu_nal_type);
+#endif
+                    network->h264_fragment_active = 0;
+                    network->h264_fragment_size = 0;
+                    return 0;
+                }
+                if (!append_annexb_fragment(
+                        network, payload + 2, payload_size - 2))
+                    return 0;
+            }
+            network->h264_fragment_sequence = sequence;
+            if (!end)
+                return 0;
+            network->h264_fragment_active = 0;
+            uint8_t nal_header =
+                (payload[0] & 0xe0) | fu_nal_type;
+            uint8_t *nal = malloc(network->h264_fragment_size + 1);
+            if (!nal)
+                return 0;
+            nal[0] = nal_header;
+            memcpy(nal + 1, network->h264_fragment,
+                   network->h264_fragment_size);
+            cache_h264_parameter_sets(
+                network, nal, network->h264_fragment_size + 1);
+            free(nal);
+            network->h264_fragment_size = 0;
+            return 0;
+        }
+        if (fu_nal_type == 6 || fu_nal_type == 9)
+            return 0;
+        if (network->h264_wait_for_idr &&
+            fu_nal_type != 5)
+            return 0;
         if (fu_nal_type == 1 && !network->h264_seen_idr)
             return 0;
         if (start) {
@@ -690,6 +892,8 @@ static int depacketize_h264(Network *network, AVPacket *packet)
             if (fu_nal_type == 5 &&
                 !append_h264_parameter_sets(network))
                 return 0;
+            if (fu_nal_type == 5)
+                network->h264_wait_for_idr = 0;
             uint8_t nal_header =
                 (payload[0] & 0xe0) | fu_nal_type;
             if (!append_annexb(network, nal_header,
@@ -701,6 +905,13 @@ static int depacketize_h264(Network *network, AVPacket *packet)
             else if (network->h264_fragment_timestamp != rtp_timestamp ||
                 sequence !=
                     (uint16_t)(network->h264_fragment_sequence + 1)) {
+#ifdef DEBUG
+                debug_log("FU-A discontinuity: ts=%u current_seq=%u active_ts=%u active_seq=%u type=%u\n",
+                          rtp_timestamp, sequence,
+                          network->h264_fragment_timestamp,
+                          network->h264_fragment_sequence,
+                          fu_nal_type);
+#endif
                 network->h264_fragment_active = 0;
                 network->h264_fragment_size = 0;
                 return 0;
@@ -736,6 +947,33 @@ static int depacketize_h264(Network *network, AVPacket *packet)
                         (int)network->h264_fragment_size);
     packet->pts = (int64_t)rtp_timestamp;
     packet->dts = (int64_t)rtp_timestamp;
+#ifdef DEBUG
+    uint8_t first_nal = 0;
+    uint8_t nal_types[16];
+    size_t nal_count = 0;
+    for (size_t i = 0; i + 4 < network->h264_fragment_size; i++) {
+        size_t nal_start = 0;
+        if (data[i] == 0 && data[i + 1] == 0 &&
+            data[i + 2] == 1)
+            nal_start = i + 3;
+        else if (data[i] == 0 && data[i + 1] == 0 &&
+                 data[i + 2] == 0 && data[i + 3] == 1)
+            nal_start = i + 4;
+        if (nal_start && nal_count < 16) {
+            nal_types[nal_count++] = data[nal_start] & 0x1f;
+            if (!first_nal)
+                first_nal = data[nal_start] & 0x1f;
+        }
+    }
+    debug_log("H264 AU emit ts=%u size=%zu first_nal=%u nal_count=%zu",
+              rtp_timestamp, network->h264_fragment_size,
+              first_nal, nal_count);
+    for (size_t i = 0; i < nal_count; i++)
+        debug_log(" %u", nal_types[i]);
+    debug_log(" wait_for_idr=%d seen_idr=%d\n",
+              network->h264_wait_for_idr,
+              network->h264_seen_idr);
+#endif
     network->h264_fragment_size = 0;
     network->h264_fragment_active = 0;
     return 1;
@@ -915,6 +1153,16 @@ static int demux_thread(void *opaque)
             if (flags >= 0)
                 fcntl(network->video_socket, F_SETFL,
                       flags | O_NONBLOCK);
+#ifdef DEBUG
+            int actual_video_buffer = 0;
+            socklen_t actual_video_buffer_size =
+                sizeof(actual_video_buffer);
+            getsockopt(network->video_socket, SOL_SOCKET, SO_RCVBUF,
+                       &actual_video_buffer,
+                       &actual_video_buffer_size);
+            debug_log("video UDP receive buffer=%d bytes\n",
+                      actual_video_buffer);
+#endif
         }
     }
     if (network->audio_socket >= 0) {
@@ -942,33 +1190,42 @@ static int demux_thread(void *opaque)
 
     AVPacket *packet = av_packet_alloc();
     uint8_t datagram[65536];
+    Uint32 log_started_ms = SDL_GetTicks();
+    Uint64 video_datagrams = 0;
+    Uint64 audio_datagrams = 0;
+    Uint64 baseline_video_packets = network->video_packets_received;
+    Uint64 baseline_audio_packets = network->audio_packets_received;
     while (!SDL_AtomicGet(&network->stop)) {
         int received = 0;
         if (network->video_socket >= 0) {
-            ssize_t length = recvfrom(network->video_socket,
-                                      datagram, sizeof(datagram), 0,
-                                      NULL, NULL);
-            if (length > 0) {
+            while (received < 4096) {
+                ssize_t length = recvfrom(network->video_socket,
+                                          datagram, sizeof(datagram),
+                                          0, NULL, NULL);
+                if (length <= 0)
+                    break;
+                received++;
+                video_datagrams++;
                 av_packet_unref(packet);
                 uint8_t *data = av_malloc((size_t)length);
                 if (data) {
                     memcpy(data, datagram, (size_t)length);
                     av_packet_from_data(packet, data, (int)length);
-                if (depacketize_h264(network, packet)) {
-                    packet->stream_index = network->video_index;
-                    network->video_packets_received++;
-                    network->video_bytes_received += packet->size;
-                    packet_queue_push(&network->queue, packet);
-                    received = 1;
+                    if (depacketize_h264(network, packet)) {
+                        packet->stream_index = network->video_index;
+                        network->video_packets_received++;
+                        network->video_bytes_received += packet->size;
+                        packet_queue_push(&network->queue, packet);
+                    }
                 }
             }
-        }
         }
         if (!received && network->audio_socket >= 0) {
             ssize_t length = recvfrom(network->audio_socket,
                                       datagram, sizeof(datagram), 0,
                                       NULL, NULL);
             if (length > 0) {
+                audio_datagrams++;
             av_packet_unref(packet);
                 uint8_t *data = av_malloc((size_t)length);
                 if (data) {
@@ -995,6 +1252,29 @@ static int demux_thread(void *opaque)
         }
         if (!received)
             SDL_Delay(1);
+#ifdef DEBUG
+        Uint32 now_ms = SDL_GetTicks();
+        if (now_ms - log_started_ms >= 1000) {
+            Uint64 video_packet_delta =
+                network->video_packets_received -
+                baseline_video_packets;
+            Uint64 audio_packet_delta =
+                network->audio_packets_received -
+                baseline_audio_packets;
+            debug_log("RTP summary video_datagrams=%llu video_AUs=%llu audio_datagrams=%llu audio_packets=%llu queue_depth=%zu wait_for_idr=%d\n",
+                      (unsigned long long)video_datagrams,
+                      (unsigned long long)video_packet_delta,
+                      (unsigned long long)audio_datagrams,
+                      (unsigned long long)audio_packet_delta,
+                      network_queue_depth(network),
+                      network->h264_wait_for_idr);
+            log_started_ms = now_ms;
+            video_datagrams = 0;
+            audio_datagrams = 0;
+            baseline_video_packets = network->video_packets_received;
+            baseline_audio_packets = network->audio_packets_received;
+        }
+#endif
     }
     av_packet_free(&packet);
     return 0;

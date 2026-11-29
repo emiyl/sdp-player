@@ -55,6 +55,10 @@ typedef struct Network {
     uint8_t *h264_parameter_sets;
     size_t h264_parameter_sets_size;
     int h264_seen_idr;
+    uint16_t h264_last_sequence;
+    uint32_t h264_ssrc;
+    int h264_ssrc_valid;
+    int h264_wait_for_idr;
 #if defined(__SWITCH__) || (!defined(_WIN32))
     int video_socket;
     int audio_socket;

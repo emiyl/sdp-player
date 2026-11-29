@@ -497,6 +497,7 @@ static void cache_h264_parameters(Media *media, AVPacket *packet)
                        media->h264_sps_size);
             int sps_width = 0;
             int sps_height = 0;
+#ifdef __SWITCH2__
             if (h264_parse_dimensions(
                     packet->data + nal_start + 1,
                     next - nal_start - 1,
@@ -506,6 +507,7 @@ static void cache_h264_parameters(Media *media, AVPacket *packet)
                 media->h264_width = sps_width;
                 media->h264_height = sps_height;
             }
+#endif
         } else if (type == 8) {
             free(media->h264_pps);
             media->h264_pps_size = next - i;
@@ -898,11 +900,29 @@ int media_decode_packet(Media *media, AVPacket *packet,
         }
     }
     int error = avcodec_send_packet(decoder, packet);
+#ifdef DEBUG
+    if (type == AVMEDIA_TYPE_VIDEO) {
+        debug_log("H264 send packet size=%d pts=%lld error=%d",
+                  packet->size, (long long)packet->pts, error);
+        if (packet->size > 0)
+            debug_log(" first_nal=%u", packet->data[0] & 0x1f);
+        debug_log("\n");
+    }
+#endif
     if (error < 0 && error != AVERROR(EAGAIN) && error != AVERROR(EINVAL))
         av_error("Video/audio decoder rejected packet", error);
 
     int received_video = 0;
     while (avcodec_receive_frame(decoder, media->frame) >= 0) {
+#ifdef DEBUG
+        if (type == AVMEDIA_TYPE_VIDEO) {
+            debug_log("H264 received frame %dx%d pts=%lld decode_error_flags=%u pict_type=%d\n",
+                      media->frame->width, media->frame->height,
+                      (long long)media->frame->pts,
+                      media->frame->decode_error_flags,
+                      media->frame->pict_type);
+        }
+#endif
         if (type == AVMEDIA_TYPE_VIDEO) {
             if (media->frame->format == AV_PIX_FMT_YUV420P ||
                 media->frame->format == AV_PIX_FMT_YUVJ420P) {
